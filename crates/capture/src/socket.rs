@@ -40,7 +40,7 @@ fn setsockopt<T>(fd: RawFd, level: i32, name: i32, val: &T, op: &'static str) ->
 #[derive(Debug)]
 pub struct PacketSocket {
     fd: OwnedFd,
-    ifindex: u32,
+    ifindex: i32,
     promisc: AtomicBool,
 }
 
@@ -50,6 +50,10 @@ impl PacketSocket {
     /// # Errors
     /// Yetki yoksa [`crate::CaptureError::Permission`].
     pub fn open(ifindex: u32) -> Result<Self> {
+        let ifindex = i32::try_from(ifindex).map_err(|_| crate::CaptureError::Io {
+            op: "interface index",
+            source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+        })?;
         // SAFETY: argümanları sabit olan basit sistem çağrısı; dönen fd kontrol ediliyor.
         let fd = unsafe {
             libc::socket(
@@ -72,7 +76,7 @@ impl PacketSocket {
 
     #[must_use]
     pub fn ifindex(&self) -> u32 {
-        self.ifindex
+        self.ifindex.unsigned_abs()
     }
 
     pub(crate) fn raw(&self) -> RawFd {
@@ -91,7 +95,7 @@ impl PacketSocket {
             sll.sll_family = libc::AF_PACKET as u16;
         }
         sll.sll_protocol = ETH_P_ALL_BE;
-        sll.sll_ifindex = i32::try_from(self.ifindex).unwrap_or(0);
+        sll.sll_ifindex = self.ifindex;
         #[allow(clippy::cast_possible_truncation)]
         let len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
         // SAFETY: `sll` geçerli bir sockaddr_ll ve `len` onun boyutu; kernel yalnızca okur.
@@ -112,7 +116,7 @@ impl PacketSocket {
             return Ok(());
         }
         let mreq = libc::packet_mreq {
-            mr_ifindex: i32::try_from(self.ifindex).unwrap_or(0),
+            mr_ifindex: self.ifindex,
             #[allow(clippy::cast_possible_truncation)]
             mr_type: libc::PACKET_MR_PROMISC as u16,
             mr_alen: 0,
@@ -247,7 +251,7 @@ impl PacketSocket {
                 ts: SystemTime::now(),
                 data: buf[..caplen].to_vec(),
                 orig_len: u32::try_from(n).unwrap_or(u32::MAX),
-                ifindex: u32::try_from(from.sll_ifindex).unwrap_or(self.ifindex),
+                ifindex: u32::try_from(from.sll_ifindex).unwrap_or(self.ifindex()),
             });
         }
         Ok(())
@@ -551,6 +555,14 @@ mod tests {
         let mut out = Vec::new();
         parse_block(b, num, first, 9, skip, &mut |p| out.push(p));
         out
+    }
+
+    #[test]
+    fn rejects_out_of_range_interface_before_opening_socket() {
+        let err = PacketSocket::open(u32::MAX).unwrap_err();
+        assert!(
+            matches!(err, crate::CaptureError::Io { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput)
+        );
     }
 
     #[test]
