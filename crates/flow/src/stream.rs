@@ -51,8 +51,39 @@ pub struct Chunk<'a> {
 struct Stored {
     dir: Dir,
     data: Vec<u8>,
+    start: usize,
     first_pkt: u64,
     marker: Option<Marker>,
+}
+
+impl Stored {
+    fn slice(&self) -> &[u8] {
+        &self.data[self.start..]
+    }
+
+    fn len(&self) -> usize {
+        self.data.len() - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start == self.data.len()
+    }
+
+    fn trim_front(&mut self, take: usize) {
+        self.start += take;
+        let live = self.len();
+        if live == 0 {
+            self.data.clear();
+            self.start = 0;
+        } else if self.start >= live {
+            self.data.copy_within(self.start.., 0);
+            self.data.truncate(live);
+            self.start = 0;
+            if self.data.capacity() > live.saturating_mul(4).max(64 * 1024) {
+                self.data.shrink_to(live.saturating_mul(2));
+            }
+        }
+    }
 }
 
 /// Bir akışın birleştirilmiş, yön değişimlerine göre parçalanmış verisi.
@@ -86,7 +117,7 @@ impl Stream {
     pub fn chunks(&self) -> impl Iterator<Item = Chunk<'_>> {
         self.chunks.iter().map(|c| Chunk {
             dir: c.dir,
-            data: &c.data,
+            data: c.slice(),
             first_pkt: c.first_pkt,
             marker: c.marker,
         })
@@ -98,7 +129,7 @@ impl Stream {
     pub fn data(&self, dir: Dir) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.stored[dir.index()]);
         for c in self.chunks.iter().filter(|c| c.dir == dir) {
-            v.extend_from_slice(&c.data);
+            v.extend_from_slice(c.slice());
         }
         v
     }
@@ -136,6 +167,7 @@ impl Stream {
             _ => self.chunks.push_back(Stored {
                 dir,
                 data: data.to_vec(),
+                start: 0,
                 first_pkt: pkt,
                 marker: None,
             }),
@@ -160,6 +192,7 @@ impl Stream {
         self.chunks.push_back(Stored {
             dir,
             data: Vec::new(),
+            start: 0,
             first_pkt: pkt,
             marker: Some(Marker::Lost(n)),
         });
@@ -181,12 +214,7 @@ impl Stream {
     pub(crate) fn trim_to(&mut self, keep: usize) -> usize {
         let mut dropped = 0;
         while self.stored_total() > keep {
-            let Some(dir) = self
-                .chunks
-                .iter()
-                .find(|c| !c.data.is_empty())
-                .map(|c| c.dir)
-            else {
+            let Some(dir) = self.chunks.iter().find(|c| !c.is_empty()).map(|c| c.dir) else {
                 break;
             };
             let excess = self.stored_total() - keep;
@@ -206,17 +234,17 @@ impl Stream {
         let Some(i) = self
             .chunks
             .iter()
-            .position(|c| c.dir == dir && !c.data.is_empty())
+            .position(|c| c.dir == dir && !c.is_empty())
         else {
             return 0;
         };
         let Some(c) = self.chunks.get_mut(i) else {
             return 0;
         };
-        let take = take.min(c.data.len());
-        c.data.drain(..take);
+        let take = take.min(c.len());
+        c.trim_front(take);
         let pkt = c.first_pkt;
-        let empty = c.data.is_empty();
+        let empty = c.is_empty();
         self.stored[di] -= take;
         let n = crate::u64_of(take);
         self.dropped[di] += n;
@@ -238,6 +266,7 @@ impl Stream {
                 Stored {
                     dir,
                     data: Vec::new(),
+                    start: 0,
                     first_pkt: pkt,
                     marker: Some(Marker::Dropped(n)),
                 },
@@ -392,5 +421,59 @@ mod tests {
             ..c
         };
         assert_eq!(render_hex(&gap), "[7 bayt eksik]");
+    }
+
+    #[test]
+    fn large_single_flow_is_linear_and_keeps_tail() {
+        use std::time::{Duration, Instant};
+
+        const CAP: usize = 4 << 20;
+        const PKTS: usize = 40_000;
+        const PAYLOAD_LEN: usize = 1_400;
+
+        let mut s = Stream::new(sid(), CAP);
+        let mut payload = vec![0u8; PAYLOAD_LEN];
+        let start = Instant::now();
+        for i in 0..PKTS {
+            let tag = u32::try_from(i).unwrap_or(u32::MAX).to_be_bytes();
+            payload[..4].copy_from_slice(&tag);
+            payload[4..].fill(u8::try_from(i & 0xff).unwrap_or(0));
+            s.push_data(
+                Dir::Client,
+                &payload,
+                u64::try_from(i + 1).unwrap_or(0),
+                true,
+            );
+        }
+        let elapsed = start.elapsed();
+
+        let total = PKTS * PAYLOAD_LEN;
+        assert_eq!(s.stored_bytes(Dir::Client), CAP);
+        assert_eq!(s.dropped_bytes(Dir::Client), (total - CAP) as u64);
+
+        let chunks: Vec<_> = s.chunks().collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks[0].marker,
+            Some(Marker::Dropped((total - CAP) as u64))
+        );
+        assert_eq!(chunks[1].data.len(), CAP);
+
+        let last_tag = u32::try_from(PKTS - 1).unwrap_or(0).to_be_bytes();
+        let last_slice = &chunks[1].data[CAP - PAYLOAD_LEN..];
+        assert_eq!(&last_slice[..4], &last_tag);
+        assert!(last_slice[4..]
+            .iter()
+            .all(|&b| b == u8::try_from((PKTS - 1) & 0xff).unwrap_or(0)));
+
+        let limit = if cfg!(debug_assertions) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        assert!(
+            elapsed < limit,
+            "40k paketlik büyük akış beklenenden uzun sürdü: {elapsed:?} (sınır: {limit:?})"
+        );
     }
 }

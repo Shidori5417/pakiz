@@ -485,8 +485,8 @@ mod tests {
 
     #[test]
     fn example_file_parses_and_matches_dump() {
-        let ex = include_str!("../../../docs/config.example.toml");
-        parse(ex, "docs/config.example.toml", None).unwrap();
+        let ex = include_str!("../../../docs/config.example.toml").replace("\r\n", "\n");
+        parse(&ex, "docs/config.example.toml", None).unwrap();
         assert_eq!(
             ex,
             dump(),
