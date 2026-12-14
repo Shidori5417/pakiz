@@ -71,6 +71,10 @@ fn looks_like_record(d: &[u8]) -> bool {
     d.len() >= 5 && (20..=24).contains(&d[0]) && d[1] == 3 && d[2] <= 4
 }
 
+const fn is_grease(v: u16) -> bool {
+    v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff
+}
+
 fn version_name(v: u16) -> Cow<'static, str> {
     match v {
         0x0300 => "SSL 3.0".into(),
@@ -78,7 +82,7 @@ fn version_name(v: u16) -> Cow<'static, str> {
         0x0302 => "TLS 1.1".into(),
         0x0303 => "TLS 1.2".into(),
         0x0304 => "TLS 1.3".into(),
-        v if v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff => "Reserved (GREASE)".into(),
+        v if is_grease(v) => "Reserved (GREASE)".into(),
         v => format!("Unknown (0x{v:04x})").into(),
     }
 }
@@ -176,7 +180,7 @@ fn extension_name(t: u16) -> &'static str {
         17513 => "application_settings",
         65037 => "encrypted_client_hello",
         65281 => "renegotiation_info",
-        t if t & 0x0f0f == 0x0a0a => "Reserved (GREASE)",
+        t if is_grease(t) => "Reserved (GREASE)",
         _ => "Unknown",
     }
 }
@@ -740,5 +744,19 @@ pub(crate) mod tests {
     fn truncation_sweep() {
         sweep(CLIENT_HELLO);
         sweep(SERVER_HELLO);
+    }
+
+    #[test]
+    fn grease_detection_requires_matching_bytes() {
+        for hi in 0u16..=0xf {
+            let b = (hi << 4) | 0x0a;
+            let grease = (b << 8) | b;
+            assert_eq!(super::extension_name(grease), "Reserved (GREASE)");
+            assert_eq!(super::version_name(grease), "Reserved (GREASE)");
+        }
+        assert_eq!(super::extension_name(0x1a2a), "Unknown");
+        assert_eq!(super::extension_name(0x0a1a), "Unknown");
+        assert_eq!(super::extension_name(0xfa0a), "Unknown");
+        assert_eq!(super::version_name(0x1a2a), "Unknown (0x1a2a)");
     }
 }
